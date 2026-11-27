@@ -379,6 +379,27 @@ div[class*="st-key-cardrow1_"] {{ min-height: 100%; }}
 .pln-side .pln-badge.bad {{ background: rgba(209,67,67,.18); color: #f19a9a; }}
 .pln-side-foot {{ font-size: 11px; color: var(--pln-side-muted); margin: 10px 6px 0; line-height: 1.5; }}
 
+
+/* ---------- panel peringatan */
+.pln-warn-sum {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 2px 0 10px; }}
+.pln-warn-wrap {{ max-height: 440px; overflow: auto; border: 1px solid var(--pln-line); border-radius: 12px;
+  background: var(--pln-surface); }}
+.pln-warn-table {{ width: 100%; border-collapse: collapse; font-size: 12.8px; }}
+.pln-warn-table th {{ position: sticky; top: 0; background: #f2f6fa; color: var(--pln-slate); font-weight: 600;
+  text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--pln-line); font-size: 11.5px;
+  letter-spacing: .03em; text-transform: uppercase; z-index: 1; }}
+.pln-warn-table td {{ padding: 8px 10px; border-bottom: 1px solid #eef2f6; vertical-align: top; color: var(--pln-ink);
+  line-height: 1.45; }}
+.pln-warn-table tr:last-child td {{ border-bottom: none; }}
+.pln-warn-table tr.error td:first-child {{ box-shadow: inset 3px 0 0 var(--pln-bad); }}
+.pln-warn-table tr.warn td:first-child {{ box-shadow: inset 3px 0 0 #e0a23a; }}
+.pln-warn-table tr.info td:first-child {{ box-shadow: inset 3px 0 0 #c9d3df; }}
+.pln-warn-table td.loc {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+  color: var(--pln-slate); word-break: break-word; min-width: 150px; }}
+.pln-warn-table td.src {{ white-space: nowrap; color: var(--pln-slate); }}
+.pln-warn-ok {{ display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--pln-ok);
+  background: var(--pln-ok-bg); border-radius: 10px; padding: 7px 12px; margin: 4px 0 2px; }}
+
 @media (max-width: 640px) {{
   .pln-hero {{ padding: 20px 18px; }}
   .pln-hero h1 {{ font-size: 22px; }}
@@ -499,8 +520,48 @@ def sidebar_status(items: List[dict], footer: str = ""):
         f'<div class="pln-status-row"><div class="pln-status-t"><b>{esc(it["label"])}</b>'
         f'<span title="{esc(it.get("tip") or it.get("detail") or "")}">{esc(it.get("detail") or "–")}</span></div>'
         f'{badge(it["badge"], it.get("kind", "off"))}</div>' for it in items)
-    n_ok = sum(1 for it in items if it.get("kind") == "ok")
+    counted = [it for it in items if it.get("count", True)]
+    n_ok = sum(1 for it in counted if it.get("kind") == "ok")
     head = (f'<div class="pln-status-h"><span class="pln-side-label" style="margin:0">Data tersimpan</span>'
-            f'{badge(f"{n_ok}/{len(items)} siap", "ok" if n_ok == len(items) else "off")}</div>')
+            f'{badge(f"{n_ok}/{len(counted)} siap", "ok" if n_ok == len(counted) else "off")}</div>')
     foot = f'<div class="pln-side-foot">{esc(footer)}</div>' if footer else ""
     _html(f'<div class="pln-side"><div class="pln-status">{head}{rows}</div>{foot}</div>', st.sidebar)
+
+
+# --------------------------------------------------------------------------- panel peringatan
+LEVEL_LABEL = {"error": ("Error", "bad"), "warn": ("Perhatian", "warn"), "info": ("Info", "off")}
+
+
+def warning_summary(issues: Sequence[dict]) -> dict:
+    out = {"error": 0, "warn": 0, "info": 0}
+    for i in issues:
+        out[i.get("level") if i.get("level") in out else "warn"] += 1
+    return out
+
+
+def warning_panel(issues: Sequence[dict], key: str = "warn_panel"):
+    """Panel 'Peringatan data' (expander) berisi tabel: level, sumber, lokasi, masalah, dampak.
+    Terbuka otomatis bila ada level error."""
+    n = warning_summary(issues)
+    if not issues:
+        _html(f'<div class="pln-warn-ok">{icon("check", 16, 2.4)}<span>Tidak ada peringatan data: rumus master, '
+              f'validasi laporan, database, dan AP2T bersih.</span></div>')
+        return
+    parts = [f"{n['error']} error" if n["error"] else "", f"{n['warn']} perhatian" if n["warn"] else "",
+             f"{n['info']} info" if n["info"] else ""]
+    title = "Peringatan data — " + " · ".join(p for p in parts if p)
+    with st.expander(("🔴 " if n["error"] else "🟠 " if n["warn"] else "ℹ️ ") + title, expanded=n["error"] > 0):
+        _html('<div class="pln-warn-sum">' + "".join(
+            badge(f"{n[k]} {LEVEL_LABEL[k][0].lower()}", LEVEL_LABEL[k][1]) for k in ("error", "warn", "info")
+            if n[k]) + "</div>")
+        order = {"error": 0, "warn": 1, "info": 2}
+        rows = "".join(
+            f'<tr class="{esc(i.get("level", "warn"))}"><td>{badge(*LEVEL_LABEL.get(i.get("level"), LEVEL_LABEL["warn"]))}</td>'
+            f'<td class="src">{esc(i.get("sumber", "–"))}</td><td class="loc">{esc(i.get("lokasi", "–"))}</td>'
+            f'<td>{esc(i.get("masalah", ""))}</td><td>{esc(i.get("dampak", "–"))}</td></tr>'
+            for i in sorted(issues, key=lambda x: order.get(x.get("level"), 1)))
+        _html('<div class="pln-warn-wrap"><table class="pln-warn-table"><thead><tr><th>Level</th><th>Sumber</th>'
+              '<th>Lokasi</th><th>Masalah</th><th>Dampak / tindakan</th></tr></thead><tbody>' + rows +
+              "</tbody></table></div>")
+        st.caption("Aplikasi hanya memberi tahu; file Anda tidak diubah. Perbaiki rumus/sel di Excel lalu unggah "
+                   "ulang bila perlu. Level Perhatian = belum memengaruhi angka saat ini.")
