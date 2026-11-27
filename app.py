@@ -31,6 +31,9 @@ from modules import growth_calc as gc
 from modules import master_rekap as mr
 from modules import pdf_parser as rp
 from modules import ui
+from modules import persist
+from modules import master_export as mexp
+from modules import master_audit as maudit
 from modules.column_utils import fmt_id, fmt_pct, period_label, period_name, to_num
 from modules.data_loader import file_hash
 
@@ -62,6 +65,40 @@ ss.setdefault("report_sheet", {})
 ss.setdefault("etl", None)            # (kunci, EtlResult)
 ss.setdefault("fc_result", None)
 ss.setdefault("an_result", None)
+ss.setdefault("persist_msg", {})     # pesan galat penyimpanan permanen per jenis file
+
+# File acuan yang tersimpan permanen (master rekap, database klaster) dimuat otomatis — sekali per sesi
+# (di Google Drive setiap muat = unduhan, jadi tidak diulang di setiap rerun).
+if not ss.get("_persist_checked"):
+    ss["_persist_checked"] = True
+    for _k in persist.kinds():
+        if ss.files.get(_k) is None:
+            _it = persist.load(_k)
+            if _it is not None:
+                ss.files[_k] = _it
+            _e = persist.pop_error(_k)
+            if _e:
+                ss.persist_msg[_k] = _e
+
+
+def _mark_persisted(kind: str):
+    from datetime import datetime
+    item = ss.files.get(kind)
+    if item:
+        item.update({"persisted": True, "saved_at": datetime.now().isoformat(timespec="seconds"),
+                     "where": persist.backend()})
+
+
+def _persist_file(kind: str, name: str, data: bytes):
+    err = persist.save(kind, name, data)
+    ss.persist_msg[kind] = err
+    if err is None:
+        _mark_persisted(kind)
+
+
+def _retry_persist_load():
+    ss["_persist_checked"] = False
+    ss.persist_msg = {}
 
 
 def _store_single(kind: str, key: str):
@@ -71,6 +108,15 @@ def _store_single(kind: str, key: str):
         ss.files[kind] = {"name": f.name, "data": data, "hash": file_hash(data)}
         if kind in ("db", "ap2t"):
             ss.etl = None
+        if kind in persist.kinds():
+            _persist_file(kind, f.name, data)
+
+
+def _forget_persisted(kind: str):
+    ss.persist_msg[kind] = persist.delete(kind)
+    ss.files[kind] = None
+    if kind == "db":
+        ss.etl = None
 
 
 def _store_reports(key: str):
@@ -105,6 +151,18 @@ def cached_ap2t(data: bytes, name: str):
 @st.cache_data(show_spinner="Menggabungkan AP2T ke database…")
 def cached_etl(db_data: bytes, db_name: str, ap_data: bytes, ap_name: str):
     return etl.run_etl(cached_db(db_data, db_name), cached_ap2t(ap_data, ap_name))
+
+
+@st.cache_data(show_spinner="Memeriksa rumus master…")
+def cached_master_audit(data: bytes, name: str):
+    return maudit.audit_master(data, name)
+
+
+@st.cache_data(show_spinner="Menyusun master terbaru (sheet KWH-MDU)…")
+def cached_master_export(m_data: bytes, m_name: str, reps: tuple):
+    """reps: ((nama, data, sheet), ...) — laporan dibaca ulang lewat cache supaya kunci cache sederhana."""
+    items = [(n, cached_report(d, n, sh)) for n, d, sh in reps]
+    return mexp.build_kwh_master(m_data, m_name, items)
 
 
 @st.cache_data(show_spinner=False)
@@ -152,6 +210,81 @@ def get_ap2t():
         return cached_ap2t(f["data"], f["name"]), None
     except Exception as e:  # noqa: BLE001
         return None, str(e)
+
+
+
+# =========================================================================== peringatan data (semua menu)
+def _iss(level, sumber, masalah, lokasi="–", dampak="–") -> dict:
+    return {"level": level, "sumber": sumber, "lokasi": lokasi, "masalah": masalah, "dampak": dampak}
+
+
+def collect_issues() -> list:
+    """Kumpulkan semua error/peringatan dari file yang tersimpan untuk panel 'Peringatan data'."""
+    out = []
+    mf = ss.files["master"]
+    m = None
+    if mf:
+        m, err = get_master()
+        if err:
+            out.append(_iss("error", "Master rekap", f"File master gagal dibaca: {err}", mf["name"],
+                            "Menu 2 & 4 tidak memakai master sampai file diperbaiki."))
+        else:
+            for w in m.warnings:
+                out.append(_iss("warn", "Master rekap", w, mf["name"], "Periksa angka bulan tersebut di Excel."))
+            if m.errors_cells:
+                out.append(_iss("info", "Master rekap", f"{m.errors_cells} sel bulan berisi data selain angka "
+                                "(teks, '-', #VALUE!).", mf["name"], "Dibaca sebagai 0."))
+        try:
+            out += cached_master_audit(mf["data"], mf["name"])
+        except Exception as e:  # noqa: BLE001
+            out.append(_iss("warn", "Master rekap", f"Rumus master tidak bisa diperiksa: {e}", mf["name"]))
+    reps, rep_errs = get_reports()
+    for e in rep_errs:
+        out.append(_iss("error", "Laporan bulanan", e, dampak="Laporan ini tidak dipakai."))
+    for name, rep in reps:
+        for w in rep.warnings:
+            out.append(_iss("warn", "Laporan bulanan", w, name, "Periksa laporan sumber."))
+    if m is not None and reps:
+        try:
+            comb = gc.combine_sources(m, reps)
+        except Exception:  # noqa: BLE001
+            comb = None
+        if comb is not None and not comb.crosscheck.empty:
+            cc = comb.crosscheck
+            g = cc[(cc["Level"] == "Golongan") & (cc["Uraian"] == "TOTAL")]
+            for _, r in g.iterrows():
+                d = r["Selisih (laporan−master)"]
+                if pd.notna(d) and abs(d) > config.TOTAL_TOLERANCE_KWH:
+                    out.append(_iss("warn", "Laporan vs master",
+                                    f"Periode {r['Periode']}: JUMLAH laporan {fmt_id(r['Laporan'])} ≠ master "
+                                    f"{fmt_id(r['Master'])} (selisih {fmt_id(d)} kWh).", "Menu 2 → cek silang",
+                                    "Aplikasi memakai angka master untuk periode ini."))
+    for kind, label, getter in (("db", "Database klaster", get_db), ("ap2t", "Transaksi AP2T", get_ap2t)):
+        f = ss.files[kind]
+        if not f:
+            continue
+        obj, err = getter()
+        if err:
+            out.append(_iss("error", label, f"File gagal dibaca: {err}", f["name"]))
+            continue
+        for w in getattr(obj, "warnings", []) or []:
+            out.append(_iss("warn", label, w, f["name"]))
+    if _etl_done():
+        for w in ss.etl[1].warnings:
+            out.append(_iss("warn", "Proses ETL", w))
+    for kind, msg in ss.persist_msg.items():
+        if msg:
+            out.append(_iss("warn", "Penyimpanan permanen", msg))
+    return out
+
+
+def warnings_panel():
+    try:
+        issues = collect_issues()
+    except Exception as e:  # noqa: BLE001 — panel tidak boleh menghentikan halaman
+        issues = [_iss("warn", "Aplikasi", f"Peringatan tidak bisa dikumpulkan: {e}")]
+    ss["_issue_summary"] = ui.warning_summary(issues)
+    ui.warning_panel(issues)
 
 
 def etl_key():
@@ -250,25 +383,40 @@ def sidebar_status():
     ]
     for kind, label in (("master", "Master rekap"), ("db", "Database klaster"), ("ap2t", "Transaksi AP2T")):
         it = f[kind]
+        perm = bool(it and it.get("persisted"))
         items.append({"label": label, "detail": ui.short_name(it["name"], 30) if it else "Belum diunggah",
-                      "tip": it["name"] if it else "", "badge": "Tersimpan" if it else "Belum",
+                      "tip": (it["name"] + (" — " + persist.saved_label(it) if perm else "")) if it else "",
+                      "badge": ("Permanen" if perm else "Tersimpan") if it else "Belum",
                       "kind": "ok" if it else "off"})
+    try:
+        n = ui.warning_summary(collect_issues())
+    except Exception:  # noqa: BLE001
+        n = {"error": 0, "warn": 0, "info": 0}
+    if n["error"]:
+        wb_, wk = f"{n['error']} error", "bad"
+    elif n["warn"]:
+        wb_, wk = f"{n['warn']} perhatian", "warn"
+    else:
+        wb_, wk = "Bersih", "ok"
     done = _etl_done()
+    items.append({"label": "Peringatan data", "detail": "Rincian di atas tiap menu", "badge": wb_, "kind": wk,
+                  "count": False})
     items.append({"label": "Proses ETL",
                   "detail": f"Periode {period_name(*ss.etl[1].period)}" if done else "Belum dijalankan",
                   "badge": "Selesai" if done else "Belum", "kind": "ok" if done else "off"})
-    ui.sidebar_status(items, footer="File tersimpan selama sesi browser ini aktif. Unggah ulang hanya bila ada "
-                                    "versi baru.")
+    ui.sidebar_status(items, footer=f"Master rekap & database klaster tersimpan permanen di "
+                                    f"{persist.location_label()}. Laporan bulanan & AP2T tersimpan selama sesi "
+                                    "browser ini aktif.")
 
 
 # =========================================================================== MENU 1
 UPLOAD_CARDS = {
     # kunci: (ikon, warna ikon, judul, keterangan, format)
-    "report": ("file", "blue", "Laporan Bulanan 309", "LAP_309",
+    "report": ("file", "blue", "Laporan Bulanan", "CR_LAP_309_PUSATNEW · boleh lebih dari satu bulan",
                ("pdf", "xlsx", "xls")),
-    "master": ("sheet", "teal", "Database Master Rekap DATA USAHA", "AGA & PP UP3 MDU · sheet KWH-MDU", ("xlsx", "xls")),
-    "db": ("database", "indigo", "Database Klaster Industri-Bisnis", "I3I2B2 · sheet DB I & DB B", ("xlsx", "xls")),
-    "ap2t": ("receipt", "amber", "Transaksi AP2T", "Medan Utara · Laporan detil tarif I2, I3 & B2", ("xls", "xlsx")),
+    "master": ("sheet", "teal", "Master Rekap DATA USAHA", "AGA & PP UP3 MDU · sheet KWH-MDU", ("xlsx", "xls")),
+    "db": ("database", "indigo", "Database Klaster", "I3I2B2 · sheet DB I & DB B", ("xlsx", "xls")),
+    "ap2t": ("receipt", "amber", "Transaksi AP2T", "Medan Utara · Laporan detil tarif I3, I4 & B3", ("xls", "xlsx")),
 }
 
 
@@ -317,11 +465,35 @@ def _card_single(kind: str, key: str, getter, meta_fn):
     obj, err = getter()
     if err:
         ui.file_row(ss.files[kind]["name"], str(err), "Gagal", "bad", icon_name=ic)
+        _persist_controls(kind)
         return None
     warns = getattr(obj, "warnings", []) or []
-    ui.file_row(ss.files[kind]["name"], meta_fn(obj),
-                f"{len(warns)} catatan" if warns else "Tersimpan", "warn" if warns else "ok", icon_name=ic)
+    item = ss.files[kind]
+    meta = meta_fn(obj)
+    if item.get("persisted"):
+        meta = f"{meta} · {persist.saved_label(item)}"
+    ui.file_row(item["name"], meta, f"{len(warns)} catatan" if warns else "Tersimpan", "warn" if warns else "ok",
+                icon_name=ic)
+    _persist_controls(kind)
     return obj
+
+
+def _persist_controls(kind: str):
+    """Keterangan & tombol hapus untuk file acuan yang tersimpan permanen."""
+    if kind not in persist.kinds():
+        return
+    msg = ss.persist_msg.get(kind)
+    item = ss.files.get(kind)
+    if msg:
+        st.warning(msg + (" File tetap dipakai selama sesi ini, tetapi perlu diunggah ulang di sesi berikutnya."
+                          if item else ""))
+        if not item:
+            st.button("Coba ambil lagi", key=f"retry_{kind}", icon=":material/refresh:", type="tertiary",
+                      on_click=_retry_persist_load)
+    if item and item.get("persisted"):
+        st.button("Hapus file tersimpan", key=f"forget_{kind}", icon=":material/delete:", type="tertiary",
+                  help="Hapus dari penyimpanan permanen. Unggah file baru cukup untuk mengganti versi lama.",
+                  on_click=_forget_persisted, args=(kind,))
 
 
 def _meta_master(m) -> str:
@@ -363,6 +535,68 @@ def _card_etl(cdb, ap):
                            file_name=etl.etl_filename(res), icon=":material/download:",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                            **_wide(st.download_button))
+
+
+
+def _readable_reports() -> list:
+    out = []
+    for f in ss.files["report"]:
+        sheet = ss.report_sheet.get(f["hash"])
+        try:
+            cached_report(f["data"], f["name"], sheet)
+        except Exception:  # noqa: BLE001 — laporan yang gagal dibaca sudah dilaporkan di kartunya
+            continue
+        out.append((f["name"], f["data"], sheet))
+    return out
+
+
+def _use_export_as_master(data: bytes, name: str):
+    ss.files["master"] = {"name": name, "data": data, "hash": file_hash(data)}
+    if "master" in persist.kinds():
+        _persist_file("master", name, data)
+
+
+def _card_master_export(m):
+    ui.card_header("sheet", "Unduh master terbaru (sheet KWH-MDU)",
+                   "Sheet KWH-MDU dari master Anda, bulan yang masih kosong diisi dari laporan bulanan. "
+                   "Format, grafik, dan rumus di sheet itu dipertahankan; blok Gabungan tahun baru dibuat "
+                   "otomatis.", ("xlsx",), "teal")
+    mf = ss.files["master"]
+    reps = _readable_reports()
+    is_xlsx = bool(mf) and mf["name"].lower().endswith((".xlsx", ".xlsm"))
+    ui.checklist([("Master rekap .xlsx", is_xlsx and m is not None), ("Laporan bulanan", bool(reps))])
+    if not (is_xlsx and m is not None and reps):
+        ui.empty_hint("Unggah master rekap (.xlsx) dan minimal satu laporan bulanan untuk menyusun master terbaru."
+                      if not (mf and not is_xlsx) else
+                      "Master tersimpan berformat .xls; simpan ulang sebagai .xlsx di Excel lalu unggah lagi.")
+        return
+    try:
+        res = cached_master_export(mf["data"], mf["name"], tuple(reps))
+    except mexp.MasterExportError as e:
+        st.info(str(e))
+        return
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Master terbaru gagal disusun: {e}")
+        return
+    stats = [(", ".join(res.filled) or "–", "bulan yang diisi")]
+    if res.new_blocks:
+        stats.append((", ".join(f"Gabungan {y}" for y in res.new_blocks), "blok tahun baru dibuat"))
+    stats.append((fmt_id(res.static_formulas), "rumus antar-sheet diganti nilai"))
+    ui.stat_grid(stats)
+    for w in res.warnings:
+        st.warning(w)
+    for sk in res.skipped:
+        st.caption("• " + sk)
+    c1, c2 = st.columns(2)
+    c1.download_button("Unduh master terbaru (.xlsx)", data=res.data, file_name=res.filename,
+                       icon=":material/download:", type="primary",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       **_wide(st.download_button))
+    c2.button("Pakai sebagai master tersimpan", icon=":material/save:", key="use_export_master",
+              help="Ganti master yang tersimpan di aplikasi dengan file ini (hanya berisi sheet KWH-MDU).",
+              on_click=_use_export_as_master, args=(res.data, res.filename), **_wide(st.button))
+    st.caption("File hasil hanya berisi sheet KWH-MDU. Rumus yang merujuk sheet/file lain diganti nilai "
+               "terakhirnya; rumus di dalam sheet tetap rumus dan dihitung ulang saat dibuka di Excel.")
 
 
 def _detail_report():
@@ -480,8 +714,10 @@ def _detail_etl():
 
 def page_upload():
     ui.page_header(MENUS[0], MENUS)
-    ui.section("Sumber data", "Cukup unggah sekali; semua menu memakai file yang tersimpan. "
-                              "Unggah file baru untuk mengganti versi lama.", "folder")
+    warnings_panel()
+    ui.section("Sumber data", f"Master rekap & database klaster cukup diunggah sekali: tersimpan di "
+                              f"{persist.location_label()} dan otomatis dimuat saat aplikasi dibuka. Unggah file "
+                              "baru untuk mengganti versi lama.", "folder")
     c1, c2, c3 = st.columns(3, gap="medium")
     with c1, st.container(key="card_report"):
         _card_report()
@@ -497,6 +733,11 @@ def page_upload():
         ap = _card_single("ap2t", "up_ap2t", get_ap2t, _meta_ap2t)
     with d2, st.container(key="card_etl"):
         _card_etl(cdb, ap)
+
+    ui.section("Perbarui master", "Gabungkan laporan bulanan terbaru ke sheet KWH-MDU master tanpa mengubah "
+                                  "format template.", "sheet")
+    with st.container(key="card_mexport"):
+        _card_master_export(m)
 
     ui.section("Detail pembacaan file", "Tabel hasil baca, validasi, dan catatan untuk tiap sumber data.", "search")
     tabs = st.tabs(["Laporan bulanan", "Master rekap", "Database klaster", "Transaksi AP2T", "Hasil ETL"])
@@ -549,6 +790,7 @@ def _trend_figs(tbl, g, metric, title):
 
 def page_growth():
     ui.page_header(MENUS[1], MENUS)
+    warnings_panel()
     ch.set_mode(_theme_mode())
     comb = get_combined()
     _, rep_errs = get_reports()
@@ -763,6 +1005,7 @@ def _cluster_help(lb: str, lc: str, tbl: pd.DataFrame):
 
 def page_cluster():
     ui.page_header(MENUS[2], MENUS, title="Klaster Industri & Bisnis (KBLI)")
+    warnings_panel()
     res, mode = get_cluster_data()
     if res is None:
         st.info("Unggah database klaster I3I2B2 (dan AP2T bulan terbaru) di Menu 1.")
@@ -841,6 +1084,7 @@ def page_cluster():
 # =========================================================================== MENU 4
 def page_forecast():
     ui.page_header(MENUS[3], MENUS)
+    warnings_panel()
     with st.expander("ℹ️ Tentang menu ini — fungsi, data, model, dan pengaturan"):
         st.markdown(
             "**Fungsi menu ini:** memperkirakan penjualan kWh beberapa bulan ke depan dari pola historis, "
@@ -937,6 +1181,7 @@ def page_forecast():
 # =========================================================================== MENU 5
 def page_anomaly():
     ui.page_header(MENUS[4], MENUS)
+    warnings_panel()
     with st.expander("ℹ️ Tentang menu ini — fungsi, data, model, dan pengaturan"):
         st.markdown(
             "**Fungsi menu ini:** menandai pelanggan Industri/Bisnis (DB I / DB B) yang konsumsinya melonjak atau "
