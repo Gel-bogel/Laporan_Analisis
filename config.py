@@ -16,6 +16,8 @@ MASTER_BLOCK_PATTERN = r"^\s*gabungan\s+(\d{4})\s*$"   # sel kolom A pembuka blo
 MASTER_START_YEAR = 2024                 # blok Gabungan sebelum tahun ini diabaikan
 MASTER_HEADER_LABEL = "TARIF"            # sel kolom A baris header bulan
 MASTER_HEADER_SEARCH_ROWS = 5            # berapa baris di bawah "Gabungan" dicari header TARIF
+MASTER_BLOCK_TAIL_ROWS = 2              # baris milik blok setelah baris JUMLAH (kumulatif & selisih);
+                                         # dipakai saat aplikasi membuat blok Gabungan tahun baru
 MASTER_SCAN_MAX_COLS = 200               # batas teknis kolom yang dibaca (sheet KWH-MDU lebar sekali)
 
 # ---------------------------------------------------------------------------
@@ -252,3 +254,22 @@ UI_MENU_META = {
     "5. Deteksi Anomali (ML)": ("troubleshoot", "alert",
                                 "Pelanggan dengan pola konsumsi janggal sebagai daftar prioritas pengecekan."),
 }
+
+
+# ---------------------------------------------------------------------------
+# 12. Penyimpanan permanen file acuan — modules/persist.py
+# ---------------------------------------------------------------------------
+# File jenis di bawah ini disalin ke folder PERSIST_DIR saat diunggah, lalu otomatis dimuat setiap
+# aplikasi dibuka, sehingga tidak perlu diunggah ulang. Laporan bulanan & AP2T tetap per sesi
+# (berganti tiap bulan). Folder relatif terhadap folder aplikasi; bisa diganti lewat variabel
+# lingkungan PLN_DATA_DIR. Folder ini sudah dimasukkan ke .gitignore (JANGAN di-push ke GitHub:
+# berisi data pelanggan).
+PERSIST_ENABLED = True
+PERSIST_DIR = "data_tersimpan"
+PERSIST_KINDS = ("master", "db")         # "master" = master rekap, "db" = database klaster I3I2B2
+# Tempat simpan: "auto" = Google Drive bila Secrets [gdrive] ada (Streamlit Cloud), selain itu folder lokal.
+# "local" = selalu folder lokal; "gdrive" = selalu Google Drive (galat bila Secrets belum diisi).
+PERSIST_BACKEND = "auto"
+GDRIVE_FOLDER_NAME = "PLN_MDU_data"      # folder yang dibuat aplikasi di Google Drive Anda
+GDRIVE_FILE_PREFIX = "pln_mdu"           # nama file di Drive: pln_mdu_master, pln_mdu_db
+GDRIVE_TIMEOUT_S = 60                    # batas waktu tiap permintaan ke Google Drive (detik)
