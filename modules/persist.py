@@ -113,9 +113,10 @@ def _atomic_write(path: Path, data: bytes):
             os.remove(tmp)
 
 
-def save(kind: str, name: str, data: bytes) -> Optional[str]:
-    """Simpan file. Mengembalikan pesan galat (str) bila gagal, None bila berhasil."""
-    if not enabled() or kind not in kinds():
+def save(kind: str, name: str, data: bytes, force: bool = False) -> Optional[str]:
+    """Simpan file. Mengembalikan pesan galat (str) bila gagal, None bila berhasil.
+    force=True: simpan walau jenisnya tidak di PERSIST_KINDS (dipakai untuk cadangan master)."""
+    if not enabled() or (kind not in kinds() and not force):
         return None
     if backend() == "gdrive":
         try:
@@ -133,9 +134,9 @@ def save(kind: str, name: str, data: bytes) -> Optional[str]:
     return None
 
 
-def load(kind: str) -> Optional[dict]:
+def load(kind: str, force: bool = False) -> Optional[dict]:
     """File tersimpan sebagai dict seperti st.session_state.files[kind] (+ 'saved_at'), atau None."""
-    if not enabled() or kind not in kinds():
+    if not enabled() or (kind not in kinds() and not force):
         return None
     if backend() == "gdrive":
         try:
