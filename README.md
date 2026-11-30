@@ -136,7 +136,13 @@ masih kosong di sheet KWH-MDU dengan angka per jenis tarif dari laporan bulanan.
   ulang saat file dibuka.
 - Bila rumus JUMLAH di template tidak menjumlahkan semua baris tarif, aplikasi menampilkan peringatan berisi
   alamat sel dan baris yang terlewat (angka per tarif tetap benar).
-- Tombol **Pakai sebagai master tersimpan** mengganti master di aplikasi dengan file hasil ini.
+- **Pembaruan otomatis** (`config.AUTO_UPDATE_MASTER = True`): setiap ada laporan bulanan berisi bulan yang
+  belum ada di master, master tersimpan (Google Drive / folder lokal) langsung diganti dengan versi yang sudah
+  berisi bulan itu. Master sebelumnya disimpan sebagai cadangan (`pln_mdu_master_prev`) dan bisa dipulihkan
+  dengan tombol **Kembalikan master sebelumnya** di Menu 1. Laporan yang bulannya sudah ada tidak mengubah
+  apa pun. Hasil dan peringatannya tampil di panel **Peringatan data**.
+- Bila pembaruan otomatis dimatikan, tombol **Pakai sebagai master tersimpan** melakukan hal yang sama secara
+  manual.
 - Master berformat .xls harus disimpan ulang sebagai .xlsx lebih dulu.
 
 ## Arsitektur folder
@@ -157,6 +163,7 @@ pln_mdu/
 │   ├── master_rekap.py     # master KWH-MDU: blok "Gabungan <tahun>" mulai config.MASTER_START_YEAR
 │   ├── etl_merge.py        # parser AP2T, loader DB I/DB B (+pivot), ETL, sd, ekspor Excel
 │   ├── growth_calc.py      # gabung master+laporan, MoM/YoY/kumulatif/target, cluster, rekonsiliasi
+│   ├── auto_master.py      # pembaruan master otomatis dari laporan bulanan + cadangan master lama
 │   ├── master_audit.py     # pemeriksaan rumus JUMLAH/subtotal & sel error di sheet KWH-MDU (panel peringatan)
 │   ├── master_export.py    # unduh master terbaru: isi sheet KWH-MDU dari laporan, blok tahun baru
 │   ├── gdrive_store.py     # simpan/muat file acuan di Google Drive (REST API, refresh token OAuth)
@@ -280,6 +287,7 @@ python tests/uji_halaman.py "<folder berisi file contoh>"
 python tests/uji_simpan.py  "<folder berisi file contoh>"
 python tests/uji_master_export.py "<folder berisi file contoh>"   # pakai LibreOffice bila ada
 python tests/uji_gdrive.py         # Google Drive tiruan (tanpa internet)
+python tests/uji_auto_master.py "<folder berisi file contoh>"
 ```
 
 Nama file yang dicari: `*CR_LAP_309*.pdf`, `*REKAP*.xlsx`, `*I3I2B2*.xlsx`, `*Medan_Utara*.xls`.

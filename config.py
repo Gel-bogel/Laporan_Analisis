@@ -270,6 +270,8 @@ PERSIST_KINDS = ("master", "db")         # "master" = master rekap, "db" = datab
 # Tempat simpan: "auto" = Google Drive bila Secrets [gdrive] ada (Streamlit Cloud), selain itu folder lokal.
 # "local" = selalu folder lokal; "gdrive" = selalu Google Drive (galat bila Secrets belum diisi).
 PERSIST_BACKEND = "auto"
+AUTO_UPDATE_MASTER = True                # laporan dengan bulan baru → master tersimpan otomatis diperbarui
+                                         # (sheet KWH-MDU; master lama disimpan sebagai cadangan)
 GDRIVE_FOLDER_NAME = "PLN_MDU_data"      # folder yang dibuat aplikasi di Google Drive Anda
 GDRIVE_FILE_PREFIX = "pln_mdu"           # nama file di Drive: pln_mdu_master, pln_mdu_db
 GDRIVE_TIMEOUT_S = 60                    # batas waktu tiap permintaan ke Google Drive (detik)

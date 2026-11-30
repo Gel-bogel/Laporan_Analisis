@@ -34,6 +34,7 @@ from modules import ui
 from modules import persist
 from modules import master_export as mexp
 from modules import master_audit as maudit
+from modules import auto_master
 from modules.column_utils import fmt_id, fmt_pct, period_label, period_name, to_num
 from modules.data_loader import file_hash
 
@@ -275,6 +276,16 @@ def collect_issues() -> list:
     for kind, msg in ss.persist_msg.items():
         if msg:
             out.append(_iss("warn", "Penyimpanan permanen", msg))
+    log = ss.get("auto_log") or {}
+    if log.get("filled"):
+        out.append(_iss("info", "Pembaruan master otomatis",
+                        f"Master diperbarui dengan {', '.join(log['filled'])}; master lama disimpan sebagai "
+                        "cadangan.", log.get("name", "–"),
+                        "Bisa dibatalkan lewat tombol 'Kembalikan master sebelumnya' di Menu 1."))
+        for w in log.get("warnings", []):
+            out.append(_iss("warn", "Pembaruan master otomatis", w, log.get("name", "–")))
+    if log.get("error"):
+        out.append(_iss("warn", "Pembaruan master otomatis", log["error"], dampak="Master tidak diubah."))
     return out
 
 
@@ -556,11 +567,68 @@ def _use_export_as_master(data: bytes, name: str):
         _persist_file("master", name, data)
 
 
+def _restore_master_backup():
+    """Kembalikan master sebelum pembaruan otomatis terakhir."""
+    bk = ss.get("_master_backup") or persist.load(auto_master.BACKUP_KIND, force=True)
+    if not bk:
+        ss.persist_msg["master"] = "Tidak ada cadangan master sebelumnya."
+        return
+    cur = ss.files.get("master")
+    ss.files["master"] = {"name": bk["name"], "data": bk["data"], "hash": file_hash(bk["data"])}
+    if "master" in persist.kinds():
+        _persist_file("master", bk["name"], bk["data"])
+        if cur:
+            persist.save(auto_master.BACKUP_KIND, cur["name"], cur["data"], force=True)
+    ss["_master_backup"] = cur
+    ss["_auto_paused"] = True               # jangan langsung diperbarui lagi di sesi ini
+    ss["auto_log"] = {"restored": True, "name": bk["name"]}
+
+
+def auto_update_master():
+    """Laporan dengan bulan baru → master tersimpan diperbarui otomatis (sekali per kombinasi file)."""
+    if not getattr(config, "AUTO_UPDATE_MASTER", False) or ss.get("_auto_paused"):
+        return
+    mf = ss.files.get("master")
+    reps = _readable_reports() if mf else []
+    if not (mf and reps):
+        return
+    key = auto_master.run_key(mf, reps)
+    if ss.get("_auto_key") == key:
+        return
+    ss["_auto_key"] = key
+    m, err = get_master()
+    if err or m is None:
+        return
+    out = auto_master.try_update(
+        mf, [(n, cached_report(d, n, sh)) for n, d, sh in reps],
+        builder=lambda d, n, r: cached_master_export(d, n, tuple(reps)))
+    if out.status == "updated":
+        ss["_master_backup"] = {"name": mf["name"], "data": mf["data"]}
+        if "master" in persist.kinds():
+            err_bk = persist.save(auto_master.BACKUP_KIND, mf["name"], mf["data"], force=True)
+            ss.files["master"] = out.new_item
+            _persist_file("master", out.new_item["name"], out.new_item["data"])
+            if err_bk and not ss.persist_msg.get("master"):
+                ss.persist_msg["master"] = "Cadangan master lama tidak tersimpan permanen: " + err_bk
+        else:
+            ss.files["master"] = out.new_item
+        ss["_auto_key"] = auto_master.run_key(ss.files["master"], reps)
+        ss["auto_log"] = {"filled": out.filled, "new_blocks": out.new_blocks, "warnings": out.warnings,
+                          "name": out.new_item["name"]}
+        try:
+            st.toast(f"Master diperbarui otomatis: {', '.join(out.filled)}", icon="✅")
+        except Exception:  # noqa: BLE001
+            pass
+    elif out.status in ("error", "skip") and out.message:
+        ss["auto_log"] = {"error": out.message}
+
+
 def _card_master_export(m):
-    ui.card_header("sheet", "Unduh master terbaru (sheet KWH-MDU)",
-                   "Sheet KWH-MDU dari master Anda, bulan yang masih kosong diisi dari laporan bulanan. "
-                   "Format, grafik, dan rumus di sheet itu dipertahankan; blok Gabungan tahun baru dibuat "
-                   "otomatis.", ("xlsx",), "teal")
+    ui.card_header("sheet", "Master terbaru (sheet KWH-MDU)",
+                   ("Laporan dengan bulan baru otomatis digabung ke master tersimpan. " if
+                    getattr(config, "AUTO_UPDATE_MASTER", False) else "") +
+                   "Bulan yang masih kosong diisi dari laporan bulanan; format, grafik, dan rumus sheet KWH-MDU "
+                   "dipertahankan; blok Gabungan tahun baru dibuat otomatis.", ("xlsx",), "teal")
     mf = ss.files["master"]
     reps = _readable_reports()
     is_xlsx = bool(mf) and mf["name"].lower().endswith((".xlsx", ".xlsm"))
@@ -573,7 +641,27 @@ def _card_master_export(m):
     try:
         res = cached_master_export(mf["data"], mf["name"], tuple(reps))
     except mexp.MasterExportError as e:
-        st.info(str(e))
+        log = ss.get("auto_log") or {}
+        if log.get("filled"):
+            st.success(f"Master sudah diperbarui otomatis dengan {', '.join(log['filled'])}"
+                       + (f" (blok baru: {', '.join(f'Gabungan {y}' for y in log['new_blocks'])})"
+                          if log.get("new_blocks") else "")
+                       + f" dan tersimpan di {persist.location_label()}. Master lama disimpan sebagai cadangan.")
+            for w in log.get("warnings", []):
+                st.warning(w)
+            c1, c2 = st.columns(2)
+            c1.download_button("Unduh master tersimpan (.xlsx)", data=mf["data"], file_name=mf["name"],
+                               icon=":material/download:", type="primary",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               **_wide(st.download_button))
+            c2.button("Kembalikan master sebelumnya", icon=":material/undo:", key="restore_master",
+                      help="Batalkan pembaruan otomatis: pakai lagi master sebelum laporan ini digabung.",
+                      on_click=_restore_master_backup, **_wide(st.button))
+        elif log.get("restored"):
+            st.info(f"Master dikembalikan ke versi sebelumnya ({log['name']}). Pembaruan otomatis dijeda sampai "
+                    "aplikasi dibuka ulang; pakai tombol di bawah bila ingin menggabungkan laporan lagi.")
+        else:
+            st.info(str(e))
         return
     except Exception as e:  # noqa: BLE001
         st.error(f"Master terbaru gagal disusun: {e}")
@@ -1281,6 +1369,7 @@ def main():
             "versi dari paket proyek terbaru, lalu hentikan (Ctrl+C) dan jalankan ulang `streamlit run app.py`.")
     ui.sidebar_brand()
     page = ui.nav(MENUS)
+    auto_update_master()
     sidebar_status()
     {MENUS[0]: page_upload, MENUS[1]: page_growth, MENUS[2]: page_cluster,
      MENUS[3]: page_forecast, MENUS[4]: page_anomaly}[page]()
