@@ -49,6 +49,13 @@ Tema "Modern Professional": area utama terang (off-white `#F8F9FA`), sidebar nav
 - Font diambil dari Google Fonts; tanpa internet otomatis memakai Segoe UI/Roboto/sans-serif.
 - Butuh Streamlit ≥ 1.50 (tema sidebar terpisah, font kustom, `st.container(key=...)`).
 
+## Format laporan bulanan yang didukung
+
+- **CR_LAP_309_PUSATNEW** (.pdf/.xlsx/.xls): kolom dikenali dari baris kode `1 | 2 | 3 | 4=5+6`.
+- **TUL 309** (mis. `Laporan_TUL_309_<tanggal>.xlsx`): tanpa baris kode; kolom dikenali dari header
+  `TARIF | PELANGGAN | DAYA (VA) | PEMAKAIAN KWH`, dan kWh diambil dari sub-kolom **JUMLAH** (bukan LWBP/WBP).
+  Teks header ada di `config.py` (`REPORT_*_HEADER`).
+
 ## Alur pemakaian bulanan
 
 1. **Menu 1** — unggah laporan `CR_LAP_309_PUSATNEW` bulan terbaru dan transaksi AP2T "Medan Utara".
@@ -288,6 +295,7 @@ python tests/uji_simpan.py  "<folder berisi file contoh>"
 python tests/uji_master_export.py "<folder berisi file contoh>"   # pakai LibreOffice bila ada
 python tests/uji_gdrive.py         # Google Drive tiruan (tanpa internet)
 python tests/uji_auto_master.py "<folder berisi file contoh>"
+python tests/uji_tul309.py "<folder berisi file TUL 309>"
 ```
 
 Nama file yang dicari: `*CR_LAP_309*.pdf`, `*REKAP*.xlsx`, `*I3I2B2*.xlsx`, `*Medan_Utara*.xls`.

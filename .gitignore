@@ -1,0 +1,16 @@
+# Data pelanggan yang tersimpan permanen oleh aplikasi — jangan di-push ke GitHub
+data_tersimpan/
+
+# Kunci rahasia Google Drive — JANGAN di-push
+.streamlit/secrets.toml
+client_secret*.json
+*token*.toml
+
+# File data contoh / hasil ETL
+*.xls
+*.xlsx
+*.pdf
+!hari_besar_template.csv
+
+__pycache__/
+*.pyc

@@ -1,11 +1,12 @@
-"""Parser laporan bulanan CR_LAP_309_PUSATNEW (.pdf / .xlsx / .xls).
+"""Parser laporan bulanan CR_LAP_309_PUSATNEW dan TUL 309 (.pdf / .xlsx / .xls).
 
 Keluaran `ReportResult`:
 - period            : (tahun, bulan) dari teks "BULAN : <Nama> <Tahun>"
 - tarif             : DataFrame [tarif, key, golongan, tt, pelanggan, daya, kwh] (urutan sesuai laporan)
 - golongan          : DataFrame index [S,R,B,I,P,L,TT,TOTAL] kolom [pelanggan, daya, kwh]
 - warnings          : daftar peringatan validasi
-Kolom dicari lewat kode kolom ("1", "2", "3", "4=5+6") dan teks header, bukan posisi tetap.
+Kolom dicari lewat kode kolom ("1", "2", "3", "4=5+6"); bila baris kode tidak ada (format TUL 309), lewat
+teks header "TARIF / PELANGGAN / DAYA / PEMAKAIAN KWH → JUMLAH". Tidak memakai posisi tetap.
 """
 from __future__ import annotations
 
@@ -70,19 +71,56 @@ def _col_by_header(rows: List[list], upto: int, text: str) -> Optional[int]:
     return None
 
 
+def _find_header_layout(rows: List[list]):
+    """Format tanpa baris kode (TUL 309): cari baris header berisi TARIF dan PEMAKAIAN KWH, lalu sub-header
+    JUMLAH di bawah grup kWh. Kembalikan (idx_baris_terakhir_header, tarif_c, plg_c, daya_c, kwh_c) atau None."""
+    kwh_rx = re.compile(config.REPORT_KWH_HEADER, re.I)
+    daya_rx = re.compile(config.REPORT_DAYA_HEADER, re.I)
+    for i, r in enumerate(rows[:config.REPORT_HEADER_SEARCH_ROWS]):
+        texts = [norm_text(data_loader.cell_text(v)) if v is not None else "" for v in r]
+        if norm_text(config.REPORT_TARIF_HEADER) not in texts:
+            continue
+        kwh_g = next((j for j, t in enumerate(texts) if kwh_rx.match(t)), None)
+        if kwh_g is None:
+            continue
+        tarif_c = texts.index(norm_text(config.REPORT_TARIF_HEADER))
+        plg_c = next((j for j, t in enumerate(texts) if t == norm_text(config.REPORT_PELANGGAN_HEADER)), None)
+        daya_c = next((j for j, t in enumerate(texts) if daya_rx.match(t)), None)
+        kwh_c, last = kwh_g, i
+        for k in range(i + 1, min(i + 3, len(rows))):        # sub-header JUMLAH di bawah grup kWh
+            sub = rows[k]
+            hit = next((j for j in range(kwh_g, len(sub))
+                        if norm_text(data_loader.cell_text(sub[j]) if sub[j] is not None else "")
+                        == norm_text(config.REPORT_KWH_SUBHEADER)), None)
+            if hit is not None:
+                kwh_c, last = hit, k
+                break
+        return last, tarif_c, plg_c, daya_c, kwh_c
+    return None
+
+
+def has_report_table(rows: List[list]) -> bool:
+    return _find_code_row(rows)[0] is not None or _find_header_layout(rows) is not None
+
+
 def parse_report_rows(rows: List[list]) -> tuple:
     """Parse baris-baris tabel laporan (hasil PDF atau Excel) → (tarif_df, golongan_df, warnings)."""
     code_i, kwh_c = _find_code_row(rows)
-    if code_i is None:
-        raise ReportParseError(f"Kolom berkode '{config.REPORT_CODE_KWH}' tidak ditemukan.")
-    code_row = rows[code_i]
-    tarif_c = _col_by_code(code_row, config.REPORT_CODE_TARIF)
-    if tarif_c is None:
-        tarif_c = _col_by_header(rows, code_i, config.REPORT_TARIF_HEADER)
-    if tarif_c is None:
-        raise ReportParseError("Kolom TARIF tidak ditemukan.")
-    plg_c = _col_by_code(code_row, config.REPORT_CODE_PELANGGAN)
-    daya_c = _col_by_code(code_row, config.REPORT_CODE_DAYA)
+    if code_i is not None:
+        code_row = rows[code_i]
+        tarif_c = _col_by_code(code_row, config.REPORT_CODE_TARIF)
+        if tarif_c is None:
+            tarif_c = _col_by_header(rows, code_i, config.REPORT_TARIF_HEADER)
+        if tarif_c is None:
+            raise ReportParseError("Kolom TARIF tidak ditemukan.")
+        plg_c = _col_by_code(code_row, config.REPORT_CODE_PELANGGAN)
+        daya_c = _col_by_code(code_row, config.REPORT_CODE_DAYA)
+    else:
+        lay = _find_header_layout(rows)
+        if lay is None:
+            raise ReportParseError(f"Tabel laporan tidak dikenali: tidak ada baris kode kolom "
+                                   f"'{config.REPORT_CODE_KWH}' maupun header TARIF + PEMAKAIAN KWH.")
+        code_i, tarif_c, plg_c, daya_c, kwh_c = lay
 
     def val(r, c):
         return to_num(r[c]) if c is not None and c < len(r) else np.nan
@@ -162,7 +200,7 @@ def _matrix_rows(mat: pd.DataFrame) -> List[list]:
 
 
 def _has_code(mat: pd.DataFrame) -> bool:
-    return _find_code_row(_matrix_rows(mat))[0] is not None
+    return has_report_table(_matrix_rows(mat))
 
 
 def _period_in_matrix(mat: pd.DataFrame) -> Optional[tuple]:
@@ -179,7 +217,8 @@ def _parse_excel(data: bytes, filename: str, sheet: Optional[str]) -> ReportResu
     if sheet is None:
         candidates = [n for n, m in mats.items() if _has_code(m)]
         if not candidates:
-            raise ReportParseError(f"Tidak ada sheet berisi kolom '{config.REPORT_CODE_KWH}'.")
+            raise ReportParseError(f"Tidak ada sheet berisi tabel laporan (kolom '{config.REPORT_CODE_KWH}' atau "
+                                   "header TARIF + PEMAKAIAN KWH).")
         if len(candidates) == 1:
             sheet = candidates[0]
         else:

@@ -40,13 +40,19 @@ TRAILING_MARK_PATTERN = r"\s+I$"         # penanda " I" di akhir label tarif
 JUMLAH_LABEL = "JUMLAH"
 
 # ---------------------------------------------------------------------------
-# 3. Laporan bulanan CR_LAP_309_PUSATNEW
+# 3. Laporan bulanan CR_LAP_309_PUSATNEW / TUL 309
 # ---------------------------------------------------------------------------
 REPORT_CODE_KWH = "4=5+6"                # kode kolom JUMLAH pemakaian kWh
 REPORT_CODE_TARIF = "1"
 REPORT_CODE_PELANGGAN = "2"
 REPORT_CODE_DAYA = "3"
 REPORT_TARIF_HEADER = "TARIF"
+# Format tanpa baris kode kolom (mis. laporan TUL 309): kolom dicari dari teks header.
+REPORT_PELANGGAN_HEADER = "PELANGGAN"
+REPORT_DAYA_HEADER = r"^DAYA\b"          # regex: "DAYA (VA)", "DAYA"
+REPORT_KWH_HEADER = r"^PEMAKAIAN\s*KWH"   # regex judul grup kolom kWh
+REPORT_KWH_SUBHEADER = "JUMLAH"          # sub-kolom di bawah grup kWh yang dipakai (bukan LWBP/WBP)
+REPORT_HEADER_SEARCH_ROWS = 40
 REPORT_SHEET_HINT = "TOTAL"              # sheet yang namanya mengandung teks ini dipilih otomatis
 REPORT_THOUSANDS_SEP = ","               # pemisah ribuan pada angka berbentuk teks (PDF)
 REPORT_DECIMAL_SEP = "."
